@@ -1,0 +1,116 @@
+name: elecfans 每日签到
+
+on:
+  schedule:
+    # GitHub Actions 的 cron 使用 UTC，北京时间 09:00 对应 UTC 01:00
+    - cron: '0 1 * * *'
+  # 允许在 Actions 页面手动点一次，方便配置完立即验证
+  workflow_dispatch:
+
+# 避免同一天多次并发触发造成重复请求
+concurrency:
+  group: elecfans-daily-sign
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: 检查 Cookie 是否已配置
+        env:
+          ELECFANS_COOKIE: ${{ secrets.ELECFANS_COOKIE }}
+        run: |
+          if [ -z "$ELECFANS_COOKIE" ]; then
+            echo "::error::请先在 Settings > Secrets and variables > Actions 添加 ELECFANS_COOKIE"
+            exit 1
+          fi
+          echo "Cookie 已配置，长度 ${#ELECFANS_COOKIE}（不打印内容）"
+
+      - name: 执行签到
+        env:
+          ELECFANS_COOKIE: ${{ secrets.ELECFANS_COOKIE }}
+          # 脚本会自动优先读取该环境变量，无需 config.json
+        run: |
+          set +e
+          python elecfans_sign.py 2>&1 | tee run.log
+          code=${PIPESTATUS[0]}
+          echo "$code" > sign_exit_code.txt
+          {
+            echo "## elecfans 签到结果"
+            echo ""
+            echo "- UTC 时间: $(date -u '+%Y-%m-%d %H:%M:%S')"
+            echo "- 退出码: \`$code\` （0 成功/已签到，2 未配 Cookie，3 Cookie 失效，1 其他失败）"
+            echo ""
+            echo '```text'
+            cat run.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+
+      - name: 推送结果到方糖
+        if: always()
+        env:
+          SCT_KEY: ${{ secrets.SCT_KEY }}
+        run: |
+          if [ -z "$SCT_KEY" ]; then
+            echo "::warning::未配置 SCT_KEY，跳过方糖推送"
+            exit 0
+          fi
+          python3 - <<'PYEOF'
+          import os, urllib.parse, urllib.request, datetime
+          key = os.environ["SCT_KEY"]
+          try:
+              code = open("sign_exit_code.txt", encoding="utf-8").read().strip()
+          except OSError:
+              code = "1"
+          labels = {"0": "签到完成/今日已签到", "2": "未配置 Cookie", "3": "Cookie 失效"}
+          status = labels.get(code, "执行失败（退出码 %s）" % code)
+          try:
+              credit = open("sign_credit.txt", encoding="utf-8").read().strip()
+          except OSError:
+              credit = ""
+          credit_line = ("当前积分：**%s**" % credit) if credit else "当前积分：未获取到"
+          title = "elecfans 签到：" + status + (" | 积分 " + credit if credit else "")
+          try:
+              log = open("run.log", encoding="utf-8", errors="replace").read()
+          except OSError:
+              log = "(无日志)"
+          desp = (
+              "## elecfans 签到结果\n\n"
+              "- 状态：**%s**\n"
+              "- %s\n"
+              "- 退出码：`%s`\n"
+              "- 时间(UTC)：%s\n"
+              "- 仓库：%s\n\n"
+              "```text\n%s\n```"
+          ) % (status, credit_line, code, datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+               os.environ.get("GITHUB_REPOSITORY", ""), log[-2000:])
+          data = urllib.parse.urlencode({"title": title, "desp": desp}).encode("utf-8")
+          req = urllib.request.Request("https://sctapi.ftqq.com/%s.send" % key, data=data)
+          try:
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  print(r.read().decode("utf-8", "replace")[:300])
+          except Exception as e:
+              print("方糖推送失败：", e)
+          PYEOF
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: elecfans-sign-log-${{ github.run_number }}
+          path: |
+            sign.log
+            run.log
+            sign_credit.txt
+          retention-days: 7
+          if-no-files-found: ignore
